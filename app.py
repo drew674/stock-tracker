@@ -14,7 +14,7 @@ from google.genai import types
 # 1. PAGE CONFIG & STRUCTURED AI SCHEMAS
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="AI Stock Scanner & Catalyst Terminal",
+    page_title="AI Whole-Market Stock Scanner",
     page_icon="📈",
     layout="wide",
 )
@@ -37,7 +37,59 @@ class NewsBatchEvaluation(BaseModel):
 
 
 # ---------------------------------------------------------
-# 2. MARKET DATA & TECHNICAL ENGINE
+# 2. WHOLE-MARKET DISCOVERY FEEDS (STAGE 1 FUNNEL)
+# ---------------------------------------------------------
+@st.cache_data(ttl=900)
+def get_live_market_movers(max_tickers: int = 25) -> list[str]:
+    """Pulls live Most Active & Top Gaining US stocks without typing tickers."""
+    discovered = []
+    # Try yfinance built-in screeners first (available in yfinance >= 0.2.50)
+    for screener_name in ["most_actives", "day_gainers"]:
+        try:
+            res = yf.screen(screener_name, count=20)
+            quotes = res.get("quotes", []) if isinstance(res, dict) else []
+            for q in quotes:
+                sym = q.get("symbol", "")
+                if sym and sym.isalpha() and len(sym) <= 5 and sym not in discovered:
+                    discovered.append(sym)
+        except Exception:
+            pass
+
+    # Fallback: scrape Yahoo Finance Most Active table if yf.screen is unavailable
+    if not discovered:
+        try:
+            tables = pd.read_html("https://finance.yahoo.com/markets/stocks/most-active/")
+            if tables and "Symbol" in tables[0].columns:
+                for sym in tables[0]["Symbol"].dropna().tolist():
+                    sym = str(sym).strip()
+                    if sym.isalpha() and len(sym) <= 5 and sym not in discovered:
+                        discovered.append(sym)
+        except Exception:
+            pass
+
+    # Ultimate backup broad-market liquid leaders
+    if not discovered:
+        discovered = [
+            "NVDA", "TSLA", "AAPL", "AMD", "PLTR", "SOFI", "AMZN", "META", "MSFT", "GOOGL",
+            "INTC", "F", "BAC", "NIO", "RIVN", "MARA", "COIN", "HOOD", "SMCI", "NFLX",
+            "UBER", "DIS", "PYPL", "SNAP", "AAL"
+        ]
+    return discovered[:max_tickers]
+
+
+@st.cache_data(ttl=86400)
+def get_sp500_tickers() -> list[str]:
+    """Fetches the full ~500 S&P 500 companies from Wikipedia."""
+    try:
+        tables = pd.read_html("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies")
+        symbols = tables[0]["Symbol"].str.replace(".", "-", regex=False).tolist()
+        return [s.strip() for s in symbols if isinstance(s, str)]
+    except Exception:
+        return ["AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "JPM", "V", "UNH", "XOM", "WMT"]
+
+
+# ---------------------------------------------------------
+# 3. MARKET DATA & TECHNICAL ENGINE
 # ---------------------------------------------------------
 @st.cache_data(ttl=300)
 def fetch_stock_data(ticker: str, period: str = "6mo") -> pd.DataFrame:
@@ -48,7 +100,6 @@ def fetch_stock_data(ticker: str, period: str = "6mo") -> pd.DataFrame:
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
-    # Trend Indicators
     df["SMA_20"] = df["Close"].rolling(window=20).mean()
     df["SMA_50"] = df["Close"].rolling(window=50).mean()
 
@@ -58,7 +109,6 @@ def fetch_stock_data(ticker: str, period: str = "6mo") -> pd.DataFrame:
     rs = gain / loss.replace(0, np.nan)
     df["RSI"] = 100 - (100 / (1 + rs))
 
-    # Volatility & ATR (14)
     df["Log_Return"] = np.log(df["Close"] / df["Close"].shift(1))
     df["Volatility_20d"] = df["Log_Return"].rolling(window=20).std() * np.sqrt(252) * 100
 
@@ -68,7 +118,6 @@ def fetch_stock_data(ticker: str, period: str = "6mo") -> pd.DataFrame:
     true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
     df["ATR_14"] = true_range.rolling(window=14).mean()
 
-    # Volume & RVOL
     df["Vol_SMA_20"] = df["Volume"].rolling(window=20).mean()
     df["RVOL"] = df["Volume"] / df["Vol_SMA_20"]
 
@@ -76,7 +125,7 @@ def fetch_stock_data(ticker: str, period: str = "6mo") -> pd.DataFrame:
 
 
 @st.cache_data(ttl=300)
-def fetch_ticker_news(ticker: str, max_items: int = 8) -> list[dict]:
+def fetch_ticker_news(ticker: str, max_items: int = 6) -> list[dict]:
     try:
         stock = yf.Ticker(ticker)
         raw_news = stock.news or []
@@ -114,7 +163,7 @@ def fetch_ticker_news(ticker: str, max_items: int = 8) -> list[dict]:
 
 
 # ---------------------------------------------------------
-# 3. SMARTER AI CATALYST & DUPLICATE-AWARE RATER
+# 4. SMARTER AI CATALYST & DUPLICATE-AWARE RATER
 # ---------------------------------------------------------
 def fallback_keyword_rater(articles: list[dict]) -> list[dict]:
     bullish_words = {"beat", "surge", "growth", "upgrade", "profit", "record", "partnership", "launch", "buy", "raise", "gain"}
@@ -207,7 +256,7 @@ def rate_news_with_gemini(ticker: str, articles: list[dict], api_key: str) -> li
 
 
 # ---------------------------------------------------------
-# 4. COMPOSITE SIGNAL & PRICE-RANGE RECOMMENDATION ENGINE
+# 5. COMPOSITE SIGNAL & PRICE-RANGE RECOMMENDATION ENGINE
 # ---------------------------------------------------------
 def compute_composite_outlook(df: pd.DataFrame, rated_news: list[dict]) -> dict:
     latest = df.iloc[-1]
@@ -218,7 +267,6 @@ def compute_composite_outlook(df: pd.DataFrame, rated_news: list[dict]) -> dict:
     score = 0.0
     reasons = []
 
-    # A. Trend Alignment
     if pd.notna(latest["SMA_20"]) and pd.notna(latest["SMA_50"]):
         if price > latest["SMA_20"] > latest["SMA_50"]:
             score += 2.0
@@ -229,7 +277,6 @@ def compute_composite_outlook(df: pd.DataFrame, rated_news: list[dict]) -> dict:
         else:
             reasons.append("Consolidating trend: Moving averages are mixed.")
 
-    # B. RSI Momentum
     rsi = float(latest["RSI"]) if pd.notna(latest["RSI"]) else 50.0
     if rsi < 32:
         score += 1.0
@@ -238,7 +285,6 @@ def compute_composite_outlook(df: pd.DataFrame, rated_news: list[dict]) -> dict:
         score -= 1.0
         reasons.append(f"RSI is overbought ({rsi:.1f}), warning of near-term pullback risk.")
 
-    # C. Relative Volume Conviction
     rvol = float(latest["RVOL"]) if pd.notna(latest["RVOL"]) else 1.0
     daily_change = (price - float(prev["Close"])) / float(prev["Close"])
     if rvol > 1.3:
@@ -247,9 +293,8 @@ def compute_composite_outlook(df: pd.DataFrame, rated_news: list[dict]) -> dict:
             reasons.append(f"High buying volume surge ({rvol:.2f}x 20-day avg) confirming upward move.")
         else:
             score -= 1.5
-            reasons.append(f"High selling volume surge ({rvol:.2f}x 20-day avg) pressuring price.")
+            reasons.append(f"High selling volume spike ({rvol:.2f}x 20-day avg) pressuring price.")
 
-    # D. Duplicate-Weighted News Catalyst Score
     if rated_news:
         weighted_scores = []
         for n in rated_news:
@@ -267,7 +312,6 @@ def compute_composite_outlook(df: pd.DataFrame, rated_news: list[dict]) -> dict:
     vol_20d = float(latest["Volatility_20d"]) if pd.notna(latest["Volatility_20d"]) else 0.0
     vol_regime = "High" if vol_20d > 40 else ("Moderate" if vol_20d > 20 else "Low")
 
-    # E. Actionable Recommendation & ATR Volatility Price Zones
     if score >= 2.5:
         recommendation = "STRONG BUY SETUP"
         direction = "Bullish"
@@ -312,21 +356,40 @@ def compute_composite_outlook(df: pd.DataFrame, rated_news: list[dict]) -> dict:
 
 
 # ---------------------------------------------------------
-# 5. SIDEBAR CONTROLS
+# 6. SIDEBAR: WHOLE-MARKET DISCOVERY & FILTERS
 # ---------------------------------------------------------
-st.title("📈 AI Multi-Stock Scanner, Price Screener & Analyst Terminal")
+st.title("📈 AI Whole-Market Scanner, Price Screener & Analyst Terminal")
 
 with st.sidebar:
-    st.header("1. Watchlist & AI Setup")
-    default_tickers = "NVDA, AAPL, MSFT, TSLA, AMD, AMZN, META, PLTR, SOFI, F, INTC, NFLX"
-    watchlist_input = st.text_area("Stocks to Scan (comma-separated)", value=default_tickers, height=90)
-    tickers = list(dict.fromkeys([t.strip().upper() for t in watchlist_input.split(",") if t.strip()]))
+    st.header("1. Market Discovery Mode")
+    scan_mode = st.radio(
+        "Where should the app find stocks?",
+        options=[
+            "🌐 Live Market Movers (Whole Market Auto-Scan)",
+            "🏛️ S&P 500 Universe (Batch Scan)",
+            "✏️ Custom Watchlist",
+        ],
+    )
+
+    if scan_mode == "🌐 Live Market Movers (Whole Market Auto-Scan)":
+        scan_count = st.slider("Number of Top Market Movers to Analyze", min_value=10, max_value=35, value=20, step=5)
+        tickers = get_live_market_movers(max_tickers=scan_count)
+        st.caption(f"Auto-discovered **{len(tickers)}** most active & top-gaining US stocks.")
+    elif scan_mode == "🏛️ S&P 500 Universe (Batch Scan)":
+        sp500 = get_sp500_tickers()
+        batch_start = st.number_input("S&P 500 Starting Index (0–475)", min_value=0, max_value=max(0, len(sp500) - 25), value=0, step=25)
+        tickers = sp500[batch_start : batch_start + 25]
+        st.caption(f"Scanning S&P 500 stocks #{batch_start+1} to #{batch_start+len(tickers)} of {len(sp500)}.")
+    else:
+        default_tickers = "NVDA, AAPL, MSFT, TSLA, AMD, AMZN, META, PLTR, SOFI, F, INTC, NFLX"
+        watchlist_input = st.text_area("Enter Tickers (comma-separated)", value=default_tickers, height=90)
+        tickers = list(dict.fromkeys([t.strip().upper() for t in watchlist_input.split(",") if t.strip()]))
 
     gemini_key = st.text_input(
-        "Gemini API Key (recommended)",
+        "Gemini API Key (optional)",
         type="password",
         value=os.getenv("GEMINI_API_KEY", ""),
-        help="Enables catalyst classification, duplicate filtering, and the Ask-the-Analyst chat.",
+        help="Enables catalyst classification, duplicate filtering, and Ask-the-Analyst chat.",
     )
 
     st.divider()
@@ -339,27 +402,27 @@ with st.sidebar:
     )
     min_rvol = st.slider("Min Relative Volume (RVOL)", min_value=0.0, max_value=3.0, value=0.0, step=0.1)
 
-    if st.button("🔄 Refresh All Market Data", use_container_width=True):
+    if st.button("🔄 Refresh Live Market Feed", use_container_width=True):
         st.cache_data.clear()
 
 
 # ---------------------------------------------------------
-# 6. TABS: MULTI-STOCK SCANNER vs. DEEP-DIVE ANALYST
+# 7. TABS: WHOLE-MARKET SCANNER vs. DEEP-DIVE ANALYST
 # ---------------------------------------------------------
-tab_scanner, tab_deepdive = st.tabs(["🚀 Multi-Stock Scanner & Screener", "🔍 Deep-Dive & Ask AI Analyst"])
+tab_scanner, tab_deepdive = st.tabs(["🚀 Whole-Market Opportunity Scanner", "🔍 Deep-Dive & Ask AI Analyst"])
 
 with tab_scanner:
-    st.subheader("Watchlist Opportunity Radar & Volatility Price-Range Recommendations")
+    st.subheader("Market-Wide Opportunity Radar & Volatility Price-Range Recommendations")
     st.caption(
-        f"Filtering stocks priced between **${min_price:,.2f} – ${max_price:,.2f}** | "
-        f"Mode: **{direction_filter}** | Min Volume Spike: **{min_rvol}x**"
+        f"Source: **{scan_mode}** | Price Range: **${min_price:,.2f} – ${max_price:,.2f}** | "
+        f"Filter: **{direction_filter}**"
     )
 
     scan_rows = []
-    progress_bar = st.progress(0, text="Scanning watchlist...")
+    progress_bar = st.progress(0, text="Scanning market feed...")
 
     for idx, t in enumerate(tickers):
-        progress_bar.progress((idx + 1) / max(len(tickers), 1), text=f"Scanning {t} ({idx+1}/{len(tickers)})...")
+        progress_bar.progress((idx + 1) / max(len(tickers), 1), text=f"Analyzing {t} ({idx+1}/{len(tickers)})...")
         df_t = fetch_stock_data(t, period="6mo")
         if df_t.empty or len(df_t) < 25:
             continue
@@ -368,7 +431,6 @@ with tab_scanner:
         rated_t = rate_news_with_gemini(t, news_t, gemini_key)
         sig = compute_composite_outlook(df_t, rated_t)
 
-        # Apply Price Range & Direction Screener Filters
         if not (min_price <= sig["price"] <= max_price):
             continue
         if sig["rvol"] < min_rvol:
@@ -399,11 +461,9 @@ with tab_scanner:
     progress_bar.empty()
 
     if not scan_rows:
-        st.warning("No stocks matched your current price range or filter settings. Try widening your price range in the sidebar.")
+        st.warning("No stocks from this scan matched your price range or filter settings. Try widening your price range in the sidebar.")
     else:
         results_df = pd.DataFrame(scan_rows).sort_values(by="Signal Score", ascending=False)
-
-        # Highlight top bullish picks at the top
         top_picks = results_df[results_df["Signal Score"] >= 1.2]
         if not top_picks.empty:
             st.success(f"Found **{len(top_picks)}** stock(s) in your price range currently trending in a favorable direction.")
@@ -419,13 +479,9 @@ with tab_scanner:
                 "News Score": st.column_config.NumberColumn(format="%+.2f"),
             },
         )
-        st.caption(
-            "Note: Suggested Entry, Target, and Stop-Loss levels are calculated automatically from each stock's "
-            "14-day Average True Range (ATR) volatility—not financial advice."
-        )
 
 with tab_deepdive:
-    selected_ticker = st.selectbox("Choose a Stock for Full Chart, Catalyst Breakdown & AI Q&A", options=tickers or ["NVDA"])
+    selected_ticker = st.selectbox("Choose a Discovered Stock to Inspect", options=tickers or ["NVDA"])
     df = fetch_stock_data(selected_ticker, period="6mo")
 
     if df.empty or len(df) < 25:
@@ -436,7 +492,6 @@ with tab_deepdive:
     rated_news = rate_news_with_gemini(selected_ticker, articles, gemini_key)
     signal = compute_composite_outlook(df, rated_news)
 
-    # Top Metrics
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric(f"{selected_ticker} Price", f"${signal['price']:,.2f}", f"{signal['pct_change']:+.2f}%")
     c2.metric("Recommendation", signal["recommendation"], f"Score: {signal['composite_score']:+.2f}")
@@ -448,7 +503,6 @@ with tab_deepdive:
         for r in signal["reasons"]:
             st.write(f"- {r}")
 
-    # Interactive Chart
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.06, row_heights=[0.72, 0.28])
     fig.add_trace(
         go.Candlestick(x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"], name="Price"),
@@ -461,7 +515,6 @@ with tab_deepdive:
     fig.update_layout(height=460, xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=20, b=10))
     st.plotly_chart(fig, use_container_width=True)
 
-    # Smart News Feed
     st.subheader(f"📰 Catalyst-Tagged News for {selected_ticker}")
     if not rated_news:
         st.info("No recent news articles found.")
@@ -480,7 +533,6 @@ with tab_deepdive:
                     st.markdown(f"Impact: **{item['expected_impact']}**")
                 st.write(item["reasoning"])
 
-    # Ask the AI Analyst Chat
     st.divider()
     st.subheader(f"💬 Ask the AI Analyst About {selected_ticker}")
     user_q = st.chat_input(f"Ask a question about {selected_ticker}'s trend, volatility, or news catalysts...")
